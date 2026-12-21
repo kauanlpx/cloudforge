@@ -143,25 +143,76 @@ def _process_deployment(
                 return
 
             df_full = (repo_dir / dockerfile_path).resolve()
+            build_context = repo_dir
             if not str(df_full).startswith(str(repo_dir.resolve())) or not df_full.is_file():
                 found = [
                     p.relative_to(repo_dir).as_posix()
                     for p in repo_dir.rglob("Dockerfile*")
                     if ".git" not in p.parts and p.is_file()
                 ]
-                hint = (
-                    f" Encontrados no repositório: {', '.join(found[:6])} — clique em Editar na aplicação e informe o caminho."
-                    if found
-                    else ""
-                )
-                append_log(f"[build] Dockerfile não encontrado em '{dockerfile_path}'.{hint}")
-                _fail_deployment(dsn, redis_client, deployment_id, application_id, app_name, "\n".join(logs) + "\n")
-                return
+                if found or dockerfile_path != "Dockerfile":
+                    hint = (
+                        f" Encontrados no repositório: {', '.join(found[:6])} — clique em Editar na aplicação e informe o caminho."
+                        if found
+                        else ""
+                    )
+                    append_log(f"[build] Dockerfile não encontrado em '{dockerfile_path}'.{hint}")
+                    _fail_deployment(dsn, redis_client, deployment_id, application_id, app_name, "\n".join(logs) + "\n")
+                    return
 
-            build_context = df_full.parent
+                # Auto-Buildpack fallback when repo has no Dockerfile at all
+                auto_df = None
+                req_file = repo_dir / "requirements.txt"
+                pkg_file = repo_dir / "package.json"
+                html_file = repo_dir / "index.html"
+
+                if req_file.is_file():
+                    req_text = req_file.read_text(encoding="utf-8-sig", errors="ignore")
+                    req_file.write_text(req_text, encoding="utf-8")
+                    entry = "app.main:app" if (repo_dir / "app" / "main.py").is_file() else "main:app"
+                    auto_df = (
+                        "FROM python:3.12-slim\n"
+                        "WORKDIR /app\n"
+                        "COPY requirements.txt .\n"
+                        "RUN pip install --no-cache-dir -r requirements.txt\n"
+                        "COPY . .\n"
+                        "EXPOSE 8000\n"
+                        f'CMD ["uvicorn", "{entry}", "--host", "0.0.0.0", "--port", "8000"]\n'
+                    )
+                    append_log(f"[buildpack] Dockerfile ausente; gerando build automático Python ({entry}).")
+                elif pkg_file.is_file():
+                    auto_df = (
+                        "FROM node:22-alpine\n"
+                        "WORKDIR /app\n"
+                        "COPY package*.json ./\n"
+                        "RUN npm install\n"
+                        "COPY . .\n"
+                        "EXPOSE 3000\n"
+                        'CMD ["npm", "start"]\n'
+                    )
+                    append_log("[buildpack] Dockerfile ausente; gerando build automático Node.js.")
+                elif html_file.is_file():
+                    auto_df = (
+                        "FROM nginx:1.27-alpine\n"
+                        "COPY . /usr/share/nginx/html\n"
+                        "EXPOSE 80\n"
+                    )
+                    append_log("[buildpack] Dockerfile ausente; gerando build automático Nginx estático.")
+
+                if not auto_df:
+                    append_log(f"[build] Dockerfile não encontrado em '{dockerfile_path}' e nenhuma stack automática detectada.")
+                    _fail_deployment(dsn, redis_client, deployment_id, application_id, app_name, "\n".join(logs) + "\n")
+                    return
+
+                df_full = repo_dir / "Dockerfile"
+                df_full.write_text(auto_df, encoding="utf-8")
+            else:
+                build_context = df_full.parent
+
             df_name = df_full.name
             df_text = df_full.read_text(encoding="utf-8", errors="ignore")
-            append_log(f"[build] Contexto: {build_context.relative_to(repo_dir).as_posix() or '.'} | Dockerfile: {df_name} | Imagem: {image_tag}...")
+            ctx_label = "." if build_context == repo_dir else build_context.relative_to(repo_dir).as_posix()
+            append_log(f"[build] Contexto: {ctx_label} | Dockerfile: {df_name} | Imagem: {image_tag}...")
             tar_bytes = _make_tar_bytes(build_context)
 
             with httpx.Client(timeout=240.0) as client:
