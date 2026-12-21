@@ -1,0 +1,79 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: cloudforge
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: cloudforge-readonly
+  namespace: cloudforge
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: cloudforge-minimal-role
+  namespace: cloudforge
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "pods/log", "services", "events", "configmaps"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "list", "watch", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: cloudforge-minimal-binding
+  namespace: cloudforge
+subjects:
+  - kind: ServiceAccount
+    name: cloudforge-readonly
+    namespace: cloudforge
+roleRef:
+  kind: Role
+  name: cloudforge-minimal-role
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cloudforge-backend
+  namespace: cloudforge
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: cloudforge-backend
+  template:
+    metadata:
+      labels:
+        app: cloudforge-backend
+    spec:
+      serviceAccountName: cloudforge-readonly
+      securityContext:
+        runAsNonRoot: true
+      containers:
+        - name: backend
+          image: cloudforge-backend:latest
+          ports:
+            - containerPort: 8000
+          readinessProbe:
+            httpGet:
+              path: /api/v1/health
+              port: 8000
+            initialDelaySeconds: 10
+            periodSeconds: 10
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: cloudforge-backend
+  namespace: cloudforge
+spec:
+  selector:
+    app: cloudforge-backend
+  ports:
+    - port: 8000
+      targetPort: 8000

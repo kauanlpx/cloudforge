@@ -1,0 +1,27 @@
+groups:
+  - name: cloudforge-infrastructure
+    rules:
+      - alert: CloudForgeTargetDown
+        expr: up == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Alvo {{ $labels.job }} indisponível"
+          description: "O endpoint monitorado está fora do ar há mais de 1 minuto."
+
+      - alert: HighHostCPUUsage
+        expr: 100 - (avg by(instance) (rate(node_cpu_seconds_total{mode="idle"}[5m])) * 100) > 85
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Uso de CPU acima de 85%"
+
+      - alert: HighHostMemoryUsage
+        expr: (1 - (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)) * 100 > 90
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Uso de Memória RAM acima de 90%"

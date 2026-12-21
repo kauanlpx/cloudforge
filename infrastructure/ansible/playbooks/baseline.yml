@@ -1,0 +1,11 @@
+---
+- name: Baseline hardening e verificação de serviços CloudForge
+  hosts: all
+  become: true
+  tasks:
+    - name: Garantir presença de pacotes essenciais de observabilidade
+      ansible.builtin.package:
+        name:
+          - curl
+          - ca-certificates
+        state: present

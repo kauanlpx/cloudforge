@@ -1,0 +1,10 @@
+replicaCount: 2
+image:
+  backend: cloudforge-backend:latest
+  frontend: cloudforge-frontend:latest
+  pullPolicy: IfNotPresent
+service:
+  backendPort: 8000
+  frontendPort: 80
+env:
+  appEnv: production

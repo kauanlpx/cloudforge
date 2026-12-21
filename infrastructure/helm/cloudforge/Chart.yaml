@@ -1,0 +1,6 @@
+apiVersion: v2
+name: cloudforge
+description: Helm chart para implantação do CloudForge
+type: application
+version: 0.2.0
+appVersion: "0.5.0"
