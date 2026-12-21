@@ -1,6 +1,6 @@
 import { FormEvent, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ExternalLink, History, PauseCircle, Rocket, RotateCcw, Trash2 } from "lucide-react";
+import { ExternalLink, History, PauseCircle, Pencil, Rocket, RotateCcw, Trash2 } from "lucide-react";
 import { useAuth } from "../context/AuthContext";
 import { apiRequest, ApplicationItem, EnvironmentItem } from "../lib/api";
 
@@ -25,6 +25,9 @@ export function ApplicationsPage() {
   const [language, setLanguage] = useState("Python");
   const [envId, setEnvId] = useState("");
   const [historyApp, setHistoryApp] = useState<ApplicationItem | null>(null);
+  const [editingApp, setEditingApp] = useState<ApplicationItem | null>(null);
+  const [editBranch, setEditBranch] = useState("");
+  const [editDockerfile, setEditDockerfile] = useState("");
   const [feedback, setFeedback] = useState<string | null>(null);
 
   const envsQuery = useQuery({
@@ -83,6 +86,27 @@ export function ApplicationsPage() {
     onError: (e) => setFeedback(e instanceof Error ? e.message : "Erro ao cadastrar")
   });
 
+  const updateMutation = useMutation({
+    mutationFn: () =>
+      apiRequest<ApplicationItem>(
+        `/applications/${editingApp!.id}`,
+        {
+          method: "PATCH",
+          body: JSON.stringify({
+            branch: editBranch,
+            dockerfile_path: editDockerfile
+          })
+        },
+        accessToken
+      ),
+    onSuccess: () => {
+      setEditingApp(null);
+      setFeedback("Configuração da aplicação atualizada.");
+      invalidateAll();
+    },
+    onError: (e) => setFeedback(e instanceof Error ? e.message : "Erro ao atualizar")
+  });
+
   const deployMutation = useMutation({
     mutationFn: (app: ApplicationItem) => {
       const parts = app.current_version.split(".").map((n) => parseInt(n, 10) || 0);
@@ -139,7 +163,7 @@ export function ApplicationsPage() {
       <div>
         <h1 className="text-2xl font-bold text-white">Applications</h1>
         <p className="text-sm text-slate-400">
-          Cadastre repositórios Git com <code>Dockerfile</code>; ao clicar em <strong>Deploy</strong>, o Worker clona o código, constrói a imagem e sobe um container real no Docker.
+          Cadastre repositórios Git informando o caminho do Dockerfile (ex.: <code>Dockerfile</code>, <code>backend/Dockerfile</code> ou <code>frontend/Dockerfile</code>).
         </p>
       </div>
 
@@ -169,7 +193,7 @@ export function ApplicationsPage() {
           required
           value={dockerfilePath}
           onChange={(e) => setDockerfilePath(e.target.value)}
-          placeholder="Dockerfile"
+          placeholder="Dockerfile ou pasta/Dockerfile"
           className="rounded-lg border border-forge-border bg-forge-bg px-3 py-2 text-sm text-white"
         />
         <select
@@ -200,6 +224,38 @@ export function ApplicationsPage() {
         {feedback && <p className="text-sm text-blue-300 md:col-span-6">{feedback}</p>}
       </form>
 
+      {editingApp && (
+        <div className="flex flex-wrap items-center gap-3 rounded-xl border border-blue-500/40 bg-forge-card p-4">
+          <span className="text-sm font-semibold text-white">Editar {editingApp.name}:</span>
+          <input
+            value={editBranch}
+            onChange={(e) => setEditBranch(e.target.value)}
+            placeholder="Branch"
+            className="rounded-lg border border-forge-border bg-forge-bg px-3 py-1.5 text-sm text-white"
+          />
+          <input
+            value={editDockerfile}
+            onChange={(e) => setEditDockerfile(e.target.value)}
+            placeholder="Caminho do Dockerfile (ex: backend/Dockerfile)"
+            className="min-w-72 flex-1 rounded-lg border border-forge-border bg-forge-bg px-3 py-1.5 text-sm text-white"
+          />
+          <button
+            type="button"
+            onClick={() => updateMutation.mutate()}
+            className="rounded-lg bg-forge-electric px-3 py-1.5 text-xs font-semibold text-white"
+          >
+            Salvar
+          </button>
+          <button
+            type="button"
+            onClick={() => setEditingApp(null)}
+            className="rounded-lg border border-forge-border px-3 py-1.5 text-xs text-slate-300"
+          >
+            Cancelar
+          </button>
+        </div>
+      )}
+
       <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
         {(appsQuery.data || []).map((app) => (
           <div key={app.id} className="flex flex-col justify-between rounded-xl border border-forge-border bg-forge-card p-5">
@@ -210,7 +266,9 @@ export function ApplicationsPage() {
                   {app.language}
                 </span>
               </div>
-              <p className="mt-2 truncate text-xs text-slate-400">{app.git_repo} ({app.branch})</p>
+              <p className="mt-2 truncate text-xs text-slate-400">
+                {app.git_repo} ({app.branch}) · <code>{app.dockerfile_path}</code>
+              </p>
               <div className="mt-3 flex items-center justify-between text-xs text-slate-300">
                 <span>
                   Status:{" "}
@@ -228,6 +286,11 @@ export function ApplicationsPage() {
                 </span>
                 <span className="font-mono">v{app.current_version}</span>
               </div>
+              {app.status === "failed" && (
+                <p className="mt-1.5 text-xs text-rose-300">
+                  Falha no último deploy — clique em <strong>Histórico</strong> para ver o motivo exato.
+                </p>
+              )}
               {app.container_name && (
                 <div className="mt-2 flex items-center justify-between rounded border border-forge-border bg-forge-bg px-2.5 py-1.5 font-mono text-xs">
                   <span className="truncate text-slate-300">{app.container_name}</span>
@@ -253,6 +316,17 @@ export function ApplicationsPage() {
                 className="inline-flex items-center gap-1 rounded-lg bg-forge-electric px-2.5 py-1.5 text-xs font-medium text-white hover:bg-blue-500 disabled:opacity-50"
               >
                 <Rocket className="h-3.5 w-3.5" /> Deploy
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingApp(app);
+                  setEditBranch(app.branch);
+                  setEditDockerfile(app.dockerfile_path);
+                }}
+                className="inline-flex items-center gap-1 rounded-lg border border-forge-border px-2.5 py-1.5 text-xs text-slate-200 hover:border-blue-400"
+              >
+                <Pencil className="h-3.5 w-3.5" /> Editar
               </button>
               <button
                 type="button"

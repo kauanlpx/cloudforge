@@ -144,17 +144,30 @@ def _process_deployment(
 
             df_full = (repo_dir / dockerfile_path).resolve()
             if not str(df_full).startswith(str(repo_dir.resolve())) or not df_full.is_file():
-                append_log(f"[build] Dockerfile não encontrado em '{dockerfile_path}'.")
+                found = [
+                    p.relative_to(repo_dir).as_posix()
+                    for p in repo_dir.rglob("Dockerfile*")
+                    if ".git" not in p.parts and p.is_file()
+                ]
+                hint = (
+                    f" Encontrados no repositório: {', '.join(found[:6])} — clique em Editar na aplicação e informe o caminho."
+                    if found
+                    else ""
+                )
+                append_log(f"[build] Dockerfile não encontrado em '{dockerfile_path}'.{hint}")
                 _fail_deployment(dsn, redis_client, deployment_id, application_id, app_name, "\n".join(logs) + "\n")
                 return
 
-            append_log(f"[build] Empacotando contexto e construindo imagem {image_tag}...")
-            tar_bytes = _make_tar_bytes(repo_dir)
+            build_context = df_full.parent
+            df_name = df_full.name
+            df_text = df_full.read_text(encoding="utf-8", errors="ignore")
+            append_log(f"[build] Contexto: {build_context.relative_to(repo_dir).as_posix() or '.'} | Dockerfile: {df_name} | Imagem: {image_tag}...")
+            tar_bytes = _make_tar_bytes(build_context)
 
             with httpx.Client(timeout=240.0) as client:
                 build_resp = client.post(
                     f"{proxy}/build",
-                    params={"t": image_tag, "dockerfile": dockerfile_path, "rm": "true"},
+                    params={"t": image_tag, "dockerfile": df_name, "rm": "true"},
                     content=tar_bytes,
                     headers={"Content-Type": "application/x-tar"},
                 )
@@ -181,7 +194,19 @@ def _process_deployment(
                         return
 
                 img_info = client.get(f"{proxy}/images/{image_tag}/json").json()
-                exposed = img_info.get("Config", {}).get("ExposedPorts") or {"80/tcp": {}}
+                exposed = img_info.get("Config", {}).get("ExposedPorts")
+                if not exposed:
+                    cmd_str = " ".join(img_info.get("Config", {}).get("Cmd") or []) + " " + df_text
+                    if "uvicorn" in cmd_str or "8000" in cmd_str:
+                        exposed = {"8000/tcp": {}}
+                    elif "5173" in cmd_str or "vite" in cmd_str or '"dev"' in cmd_str:
+                        exposed = {"5173/tcp": {}}
+                    elif "3000" in cmd_str:
+                        exposed = {"3000/tcp": {}}
+                    elif "5000" in cmd_str:
+                        exposed = {"5000/tcp": {}}
+                    else:
+                        exposed = {"80/tcp": {}}
 
                 append_log(f"[docker] Recriando container {container_name}...")
                 client.post(f"{proxy}/containers/{container_name}/stop")
