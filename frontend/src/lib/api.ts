@@ -71,6 +71,8 @@ export interface ApplicationItem {
   environment_id: string;
   status: string;
   current_version: string;
+  container_name?: string;
+  runtime_url?: string;
   created_at: string;
 }
 

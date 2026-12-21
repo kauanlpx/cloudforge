@@ -87,6 +87,32 @@ def test_deploy_rollback_and_production_rbac_gate(auth_client):
     assert app_res.status_code == 201
     app_id = app_res.json()["id"]
 
+    # Validação de segurança contra git_repo e dockerfile_path inseguros
+    bad_repo = tc.post(
+        "/api/v1/applications",
+        headers=admin_headers,
+        json={
+            "name": "bad-repo-app",
+            "git_repo": "file:///etc/passwd",
+            "language": "Python",
+            "environment_id": prod_env["id"],
+        },
+    )
+    assert bad_repo.status_code == 422
+
+    bad_df = tc.post(
+        "/api/v1/applications",
+        headers=admin_headers,
+        json={
+            "name": "bad-df-app",
+            "git_repo": "https://github.com/kauanlpx/sample",
+            "dockerfile_path": "../../etc/Dockerfile",
+            "language": "Python",
+            "environment_id": prod_env["id"],
+        },
+    )
+    assert bad_df.status_code == 400
+
     # Developer NÃO pode fazer deploy em produção
     denied = tc.post(
         f"/api/v1/applications/{app_id}/deploy",

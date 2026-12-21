@@ -158,6 +158,8 @@ class Application(Base):
     )
     status: Mapped[str] = mapped_column(String(32), default="registered", nullable=False)
     current_version: Mapped[str] = mapped_column(String(64), default="0.0.0", nullable=False)
+    container_name: Mapped[str] = mapped_column(String(120), default="", nullable=False)
+    runtime_url: Mapped[str] = mapped_column(String(255), default="", nullable=False)
     ci_config: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
@@ -192,6 +194,7 @@ class Deployment(Base):
         String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )
     notes: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    logs: Mapped[str] = mapped_column(Text, default="", nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
     application: Mapped["Application"] = relationship(back_populates="deployments")

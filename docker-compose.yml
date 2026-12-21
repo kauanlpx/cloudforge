@@ -38,9 +38,13 @@ services:
       IMAGES: 1
       NETWORKS: 1
       VOLUMES: 1
+      BUILD: 1
       INFO: 1
       PING: 1
       POST: 1
+      ALLOW_START: 1
+      ALLOW_STOP: 1
+      ALLOW_RESTARTS: 1
       EXEC: 0
       AUTH: 0
       SECRETS: 0
@@ -82,6 +86,7 @@ services:
     restart: unless-stopped
     environment:
       REDIS_URL: redis://redis:6379/0
+      DOCKER_PROXY_URL: http://docker-proxy:2375
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-cloudforge}:${POSTGRES_PASSWORD:-cloudforge_dev_password}@postgres:5432/${POSTGRES_DB:-cloudforge}
     depends_on:
       postgres:

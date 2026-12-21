@@ -1,10 +1,18 @@
+import io
 import json
 import logging
 import os
+from pathlib import Path
+import re
 import signal
+import subprocess
 import sys
+import tarfile
+import tempfile
 import time
+import uuid
 
+import httpx
 import psycopg
 import redis
 
@@ -29,6 +37,239 @@ signal.signal(signal.SIGINT, _handle_signal)
 
 def _normalize_pg_dsn(url: str) -> str:
     return url.replace("postgresql+psycopg://", "postgresql://")
+
+
+def _slugify(name: str) -> str:
+    slug = re.sub(r"[^a-z0-9-]+", "-", name.lower()).strip("-")
+    return slug[:40] or "app"
+
+
+def _make_tar_bytes(root_dir: Path) -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        for item in root_dir.rglob("*"):
+            if ".git" in item.parts:
+                continue
+            tar.add(item, arcname=item.relative_to(root_dir).as_posix())
+    return buf.getvalue()
+
+
+def _fail_deployment(
+    dsn: str,
+    redis_client: redis.Redis,
+    deployment_id: str,
+    application_id: str,
+    app_name: str,
+    log_text: str,
+) -> None:
+    if dsn.startswith("postgresql"):
+        with psycopg.connect(dsn) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE deployments SET status = %s, logs = logs || %s WHERE id = %s",
+                    ("failed", log_text, deployment_id),
+                )
+                cur.execute(
+                    "UPDATE applications SET status = %s WHERE id = %s",
+                    ("failed", application_id),
+                )
+                cur.execute(
+                    "INSERT INTO notifications (id, title, message, category, channel, is_read, created_at) "
+                    "VALUES (%s, %s, %s, %s, %s, false, NOW())",
+                    (
+                        str(uuid.uuid4()),
+                        f"Falha no deploy: {app_name}",
+                        log_text.splitlines()[-1][:240] if log_text else "Erro no build/deploy",
+                        "deployment",
+                        "in_app",
+                    ),
+                )
+            conn.commit()
+    redis_client.publish(
+        "cloudforge:events",
+        json.dumps({"event": "deployment.failed", "application": app_name, "deployment_id": deployment_id}),
+    )
+
+
+def _process_deployment(
+    db_url: str,
+    docker_proxy_url: str,
+    redis_client: redis.Redis,
+    payload: dict,
+) -> None:
+    deployment_id = payload["deployment_id"]
+    application_id = payload["application_id"]
+    app_name = payload["app_name"]
+    git_repo = payload["git_repo"]
+    branch = payload.get("branch", "main")
+    dockerfile_path = payload.get("dockerfile_path", "Dockerfile").lstrip("/")
+    version = payload["version"]
+    env_slug = payload.get("env_slug", "development")
+
+    dsn = _normalize_pg_dsn(db_url)
+    logs: list[str] = []
+
+    def append_log(line: str) -> None:
+        logs.append(line)
+        logger.info("[%s] %s", app_name, line)
+
+    if not docker_proxy_url:
+        _fail_deployment(dsn, redis_client, deployment_id, application_id, app_name, "[erro] DOCKER_PROXY_URL não configurado.\n")
+        return
+
+    if not re.match(r"^https?://[^\s]+$", git_repo) or ".." in dockerfile_path.split("/"):
+        _fail_deployment(dsn, redis_client, deployment_id, application_id, app_name, "[erro] URL Git ou Dockerfile inválido.\n")
+        return
+
+    slug = _slugify(f"{app_name}-{env_slug}")
+    container_name = f"cf-{slug}"
+    image_tag = f"cloudforge-app-{slug}:{version}"
+    proxy = docker_proxy_url.rstrip("/")
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="cf-build-") as tmpdir:
+            repo_dir = Path(tmpdir)
+            append_log(f"[git] Clonando {git_repo} (branch {branch})...")
+            proc = subprocess.run(
+                ["git", "clone", "--depth", "1", "--branch", branch, "--", git_repo, str(repo_dir)],
+                capture_output=True,
+                text=True,
+                timeout=90,
+                shell=False,
+            )
+            if proc.returncode != 0:
+                append_log(f"[git] Falha ao clonar: {proc.stderr.strip()}")
+                _fail_deployment(dsn, redis_client, deployment_id, application_id, app_name, "\n".join(logs) + "\n")
+                return
+
+            df_full = (repo_dir / dockerfile_path).resolve()
+            if not str(df_full).startswith(str(repo_dir.resolve())) or not df_full.is_file():
+                append_log(f"[build] Dockerfile não encontrado em '{dockerfile_path}'.")
+                _fail_deployment(dsn, redis_client, deployment_id, application_id, app_name, "\n".join(logs) + "\n")
+                return
+
+            append_log(f"[build] Empacotando contexto e construindo imagem {image_tag}...")
+            tar_bytes = _make_tar_bytes(repo_dir)
+
+            with httpx.Client(timeout=240.0) as client:
+                build_resp = client.post(
+                    f"{proxy}/build",
+                    params={"t": image_tag, "dockerfile": dockerfile_path, "rm": "true"},
+                    content=tar_bytes,
+                    headers={"Content-Type": "application/x-tar"},
+                )
+                if build_resp.status_code >= 400:
+                    append_log(f"[build] Erro HTTP {build_resp.status_code}: {build_resp.text[:500]}")
+                    _fail_deployment(dsn, redis_client, deployment_id, application_id, app_name, "\n".join(logs) + "\n")
+                    return
+
+                for raw_line in build_resp.text.splitlines():
+                    if not raw_line.strip():
+                        continue
+                    try:
+                        evt = json.loads(raw_line)
+                    except json.JSONDecodeError:
+                        continue
+                    if "stream" in evt:
+                        txt = evt["stream"].strip()
+                        if txt:
+                            logs.append(f"[docker] {txt}")
+                    if "errorDetail" in evt or "error" in evt:
+                        err_msg = evt.get("error") or evt.get("errorDetail", {}).get("message", "Erro no build")
+                        append_log(f"[build] ERRO: {err_msg}")
+                        _fail_deployment(dsn, redis_client, deployment_id, application_id, app_name, "\n".join(logs[-40:]) + "\n")
+                        return
+
+                img_info = client.get(f"{proxy}/images/{image_tag}/json").json()
+                exposed = img_info.get("Config", {}).get("ExposedPorts") or {"80/tcp": {}}
+
+                append_log(f"[docker] Recriando container {container_name}...")
+                client.post(f"{proxy}/containers/{container_name}/stop")
+                client.delete(f"{proxy}/containers/{container_name}", params={"force": "true"})
+
+                create_resp = client.post(
+                    f"{proxy}/containers/create",
+                    params={"name": container_name},
+                    json={
+                        "Image": image_tag,
+                        "ExposedPorts": exposed,
+                        "Labels": {
+                            "cloudforge.managed": "true",
+                            "cloudforge.app": app_name,
+                            "cloudforge.env": env_slug,
+                            "cloudforge.version": version,
+                        },
+                        "HostConfig": {
+                            "PublishAllPorts": True,
+                            "Memory": 536870912,
+                            "RestartPolicy": {"Name": "unless-stopped"},
+                        },
+                    },
+                )
+                if create_resp.status_code >= 400:
+                    append_log(f"[docker] Erro ao criar container: {create_resp.text}")
+                    _fail_deployment(dsn, redis_client, deployment_id, application_id, app_name, "\n".join(logs[-40:]) + "\n")
+                    return
+
+                start_resp = client.post(f"{proxy}/containers/{container_name}/start")
+                if start_resp.status_code >= 400:
+                    append_log(f"[docker] Erro ao iniciar container: {start_resp.text}")
+                    _fail_deployment(dsn, redis_client, deployment_id, application_id, app_name, "\n".join(logs[-40:]) + "\n")
+                    return
+
+                inspect = client.get(f"{proxy}/containers/{container_name}/json").json()
+                ports_map = inspect.get("NetworkSettings", {}).get("Ports") or {}
+                runtime_url = ""
+                for bindings in ports_map.values():
+                    if bindings and isinstance(bindings, list) and bindings[0].get("HostPort"):
+                        runtime_url = f"http://localhost:{bindings[0]['HostPort']}"
+                        break
+
+                append_log(
+                    f"[deploy] Container {container_name} em execução"
+                    + (f" em {runtime_url}" if runtime_url else " (sem porta HTTP exposta).")
+                )
+
+        if dsn.startswith("postgresql"):
+            with psycopg.connect(dsn) as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "UPDATE deployments SET status = %s, logs = logs || %s WHERE id = %s",
+                        ("succeeded", "\n".join(logs[-50:]) + "\n", deployment_id),
+                    )
+                    cur.execute(
+                        "UPDATE applications SET status = %s, current_version = %s, container_name = %s, runtime_url = %s WHERE id = %s",
+                        ("running", version, container_name, runtime_url, application_id),
+                    )
+                    cur.execute(
+                        "INSERT INTO notifications (id, title, message, category, channel, is_read, created_at) "
+                        "VALUES (%s, %s, %s, %s, %s, false, NOW())",
+                        (
+                            str(uuid.uuid4()),
+                            f"Deploy concluído: {app_name}",
+                            f"Container {container_name} v{version} em execução"
+                            + (f" ({runtime_url})" if runtime_url else ""),
+                            "deployment",
+                            "in_app",
+                        ),
+                    )
+                conn.commit()
+
+        redis_client.publish(
+            "cloudforge:events",
+            json.dumps(
+                {
+                    "event": "deployment.succeeded",
+                    "application": app_name,
+                    "version": version,
+                    "container_name": container_name,
+                    "runtime_url": runtime_url,
+                }
+            ),
+        )
+    except Exception as exc:
+        append_log(f"[erro] Exceção no worker: {exc}")
+        _fail_deployment(dsn, redis_client, deployment_id, application_id, app_name, "\n".join(logs[-40:]) + "\n")
 
 
 def _process_pipeline(db_url: str, redis_client: redis.Redis, execution_id: str) -> None:
@@ -96,6 +337,7 @@ def _process_pipeline(db_url: str, redis_client: redis.Redis, execution_id: str)
 
 def main() -> int:
     redis_url = os.getenv("REDIS_URL", "redis://redis:6379/0")
+    docker_proxy_url = os.getenv("DOCKER_PROXY_URL", "")
     db_url = os.getenv("DATABASE_URL", "")
     logger.info("CloudForge Worker conectado em %s", redis_url.split("@")[-1])
     client = redis.Redis.from_url(redis_url, decode_responses=True)
@@ -109,6 +351,7 @@ def main() -> int:
             job = json.loads(raw)
             job_id = job.get("job_id", "unknown")
             job_type = job.get("type", "generic")
+            payload = job.get("payload") or {}
             logger.info("Processando job %s (%s)", job_id, job_type)
 
             client.publish(
@@ -118,6 +361,8 @@ def main() -> int:
 
             if job_type == "pipeline.run":
                 _process_pipeline(db_url, client, job_id)
+            elif job_type == "deployment.execute":
+                _process_deployment(db_url, docker_proxy_url, client, payload)
 
             client.publish(
                 "cloudforge:events",

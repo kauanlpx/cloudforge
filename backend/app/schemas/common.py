@@ -47,8 +47,8 @@ class EnvironmentOut(BaseModel):
 class ApplicationCreate(BaseModel):
     name: str = Field(min_length=2, max_length=120)
     description: str = Field(default="", max_length=1000)
-    git_repo: str = Field(min_length=4, max_length=255)
-    branch: str = Field(default="main", min_length=1, max_length=80)
+    git_repo: str = Field(min_length=8, max_length=255, pattern=r"^https?://[^\s]+$")
+    branch: str = Field(default="main", min_length=1, max_length=80, pattern=r"^[a-zA-Z0-9._/-]+$")
     language: str = Field(min_length=1, max_length=60)
     dockerfile_path: str = Field(default="Dockerfile", min_length=1, max_length=200)
     environment_id: str
@@ -65,6 +65,8 @@ class ApplicationOut(BaseModel):
     environment_id: str
     status: str
     current_version: str
+    container_name: str = ""
+    runtime_url: str = ""
     created_at: datetime
 
 

@@ -1,11 +1,13 @@
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
+import httpx
 from pydantic import BaseModel, Field
 from sqlalchemy import desc, select
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_user_permissions, require_permission
+from app.core.config import get_settings
 from app.db.session import get_db
 from app.models.core import Application, Deployment, Environment, Notification, User
 from app.schemas.common import ApplicationCreate, ApplicationOut
@@ -17,7 +19,7 @@ router = APIRouter(prefix="/applications", tags=["Aplicações"])
 
 class ApplicationUpdate(BaseModel):
     description: Optional[str] = Field(default=None, max_length=1000)
-    branch: Optional[str] = Field(default=None, min_length=1, max_length=80)
+    branch: Optional[str] = Field(default=None, min_length=1, max_length=80, pattern=r"^[a-zA-Z0-9._/-]+$")
     dockerfile_path: Optional[str] = Field(default=None, min_length=1, max_length=200)
 
 
@@ -29,6 +31,13 @@ class DeployRequest(BaseModel):
 class RollbackRequest(BaseModel):
     target_version: Optional[str] = Field(default=None, max_length=64)
     notes: str = Field(default="Rollback operacional", max_length=500)
+
+
+def _validate_dockerfile_path(path: str) -> str:
+    clean = path.strip().lstrip("/")
+    if not clean or ".." in clean.split("/"):
+        raise HTTPException(status_code=400, detail="Caminho do Dockerfile inválido")
+    return clean
 
 
 def _to_out(a: Application) -> ApplicationOut:
@@ -43,8 +52,24 @@ def _to_out(a: Application) -> ApplicationOut:
         environment_id=a.environment_id,
         status=a.status,
         current_version=a.current_version,
+        container_name=a.container_name,
+        runtime_url=a.runtime_url,
         created_at=a.created_at,
     )
+
+
+def _docker_container_op(container_name: str, method: str, suffix: str = "") -> None:
+    proxy_url = get_settings().docker_proxy_url.strip().rstrip("/")
+    if not proxy_url or not container_name:
+        return
+    try:
+        with httpx.Client(timeout=8.0) as client:
+            if method == "POST":
+                client.post(f"{proxy_url}/containers/{container_name}{suffix}")
+            elif method == "DELETE":
+                client.delete(f"{proxy_url}/containers/{container_name}{suffix}")
+    except httpx.HTTPError:
+        pass
 
 
 @router.get("", response_model=List[ApplicationOut])
@@ -76,13 +101,14 @@ def create_application(
     if existing:
         raise HTTPException(status_code=409, detail="Aplicação já cadastrada neste ambiente")
 
+    dockerfile_clean = _validate_dockerfile_path(payload.dockerfile_path)
     app_obj = Application(
         name=payload.name.strip(),
         description=payload.description.strip(),
         git_repo=payload.git_repo.strip(),
         branch=payload.branch.strip(),
         language=payload.language.strip(),
-        dockerfile_path=payload.dockerfile_path.strip(),
+        dockerfile_path=dockerfile_clean,
         environment_id=payload.environment_id,
     )
     db.add(app_obj)
@@ -118,7 +144,7 @@ def update_application(
     if payload.branch is not None:
         app_obj.branch = payload.branch.strip()
     if payload.dockerfile_path is not None:
-        app_obj.dockerfile_path = payload.dockerfile_path.strip()
+        app_obj.dockerfile_path = _validate_dockerfile_path(payload.dockerfile_path)
 
     db.commit()
     db.refresh(app_obj)
@@ -143,7 +169,12 @@ def suspend_application(
     app_obj = db.scalar(select(Application).where(Application.id == app_id))
     if not app_obj:
         raise HTTPException(status_code=404, detail="Aplicação não encontrada")
-    app_obj.status = "suspended" if app_obj.status != "suspended" else "running"
+
+    suspending = app_obj.status != "suspended"
+    app_obj.status = "suspended" if suspending else "running"
+    if app_obj.container_name:
+        _docker_container_op(app_obj.container_name, "POST", "/stop" if suspending else "/start")
+
     db.commit()
     db.refresh(app_obj)
     record_audit(
@@ -169,8 +200,11 @@ def delete_application(
     if not app_obj:
         raise HTTPException(status_code=404, detail="Aplicação não encontrada")
     name = app_obj.name
+    container_name = app_obj.container_name
     db.delete(app_obj)
     db.commit()
+    if container_name:
+        _docker_container_op(container_name, "DELETE", "?force=true")
     record_audit(
         db,
         action="applications.delete",
@@ -201,6 +235,7 @@ def list_deployments(
             "status": d.status,
             "is_rollback": d.is_rollback,
             "notes": d.notes,
+            "logs": d.logs,
             "created_at": d.created_at,
         }
         for d in deps
@@ -228,31 +263,61 @@ def deploy_application(
             detail="Deploy em ambiente protegido exige permissão deployments:approve_prod",
         )
 
+    settings = get_settings()
+    async_docker = bool(settings.redis_url.strip() and settings.docker_proxy_url.strip())
+
     prev = app_obj.current_version
     dep = Deployment(
         application_id=app_obj.id,
         environment_id=env.id,
         version=payload.version.strip(),
         previous_version=prev,
-        status="succeeded",
+        status="queued" if async_docker else "succeeded",
         triggered_by=current_user.id,
         notes=payload.notes.strip(),
+        logs=(
+            f"[deploy] Enfileirado para clone, build Docker e execução em {env.name}.\n"
+            if async_docker
+            else "[deploy] Registrado sem runtime Docker conectado.\n"
+        ),
     )
-    app_obj.current_version = dep.version
-    app_obj.status = "running"
+
+    if async_docker:
+        app_obj.status = "deploying"
+    else:
+        app_obj.current_version = dep.version
+        app_obj.status = "running"
+
     db.add(dep)
-    db.add(
-        Notification(
-            title=f"Deploy concluído: {app_obj.name}",
-            message=f"Versão {dep.version} implantada em {env.name}.",
-            category="deployment",
+    if not async_docker:
+        db.add(
+            Notification(
+                title=f"Deploy concluído: {app_obj.name}",
+                message=f"Versão {dep.version} implantada em {env.name}.",
+                category="deployment",
+            )
         )
-    )
     db.commit()
     db.refresh(dep)
 
-    enqueue_job(dep.id, "deployment.execute", {"application": app_obj.name, "version": dep.version})
-    publish_event("deployment.succeeded", {"application": app_obj.name, "version": dep.version})
+    if async_docker:
+        enqueue_job(
+            dep.id,
+            "deployment.execute",
+            {
+                "deployment_id": dep.id,
+                "application_id": app_obj.id,
+                "app_name": app_obj.name,
+                "git_repo": app_obj.git_repo,
+                "branch": app_obj.branch,
+                "dockerfile_path": app_obj.dockerfile_path,
+                "version": dep.version,
+                "env_slug": env.slug,
+            },
+        )
+    else:
+        publish_event("deployment.succeeded", {"application": app_obj.name, "version": dep.version})
+
     record_audit(
         db,
         action="deployments.execute",
@@ -297,22 +362,47 @@ def rollback_application(
     if not target or target == "0.0.0":
         raise HTTPException(status_code=400, detail="Não há versão anterior válida para rollback")
 
+    settings = get_settings()
+    async_docker = bool(settings.redis_url.strip() and settings.docker_proxy_url.strip())
+
     prev = app_obj.current_version
     rb = Deployment(
         application_id=app_obj.id,
         environment_id=app_obj.environment_id,
         version=target,
         previous_version=prev,
-        status="succeeded",
+        status="queued" if async_docker else "succeeded",
         is_rollback=True,
         triggered_by=current_user.id,
         notes=payload.notes,
+        logs=f"[rollback] Restaurando versão {target}...\n",
     )
-    app_obj.current_version = target
-    app_obj.status = "running"
+    if async_docker:
+        app_obj.status = "deploying"
+    else:
+        app_obj.current_version = target
+        app_obj.status = "running"
+
     db.add(rb)
     db.commit()
     db.refresh(rb)
+
+    if async_docker:
+        enqueue_job(
+            rb.id,
+            "deployment.execute",
+            {
+                "deployment_id": rb.id,
+                "application_id": app_obj.id,
+                "app_name": app_obj.name,
+                "git_repo": app_obj.git_repo,
+                "branch": app_obj.branch,
+                "dockerfile_path": app_obj.dockerfile_path,
+                "version": target,
+                "env_slug": env.slug if env else "development",
+                "is_rollback": True,
+            },
+        )
 
     record_audit(
         db,
@@ -323,4 +413,4 @@ def rollback_application(
         request=request,
         details={"from": prev, "to": target},
     )
-    return {"id": rb.id, "restored_version": target, "previous_version": prev}
+    return {"id": rb.id, "restored_version": target, "previous_version": prev, "status": rb.status}

@@ -1,6 +1,6 @@
 import { FormEvent, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { History, PauseCircle, Rocket, RotateCcw, Trash2 } from "lucide-react";
+import { ExternalLink, History, PauseCircle, Rocket, RotateCcw, Trash2 } from "lucide-react";
 import { useAuth } from "../context/AuthContext";
 import { apiRequest, ApplicationItem, EnvironmentItem } from "../lib/api";
 
@@ -11,6 +11,7 @@ interface DeploymentRow {
   status: string;
   is_rollback: boolean;
   notes: string;
+  logs?: string;
   created_at: string;
 }
 
@@ -19,6 +20,8 @@ export function ApplicationsPage() {
   const queryClient = useQueryClient();
   const [name, setName] = useState("");
   const [gitRepo, setGitRepo] = useState("");
+  const [branch, setBranch] = useState("main");
+  const [dockerfilePath, setDockerfilePath] = useState("Dockerfile");
   const [language, setLanguage] = useState("Python");
   const [envId, setEnvId] = useState("");
   const [historyApp, setHistoryApp] = useState<ApplicationItem | null>(null);
@@ -33,14 +36,19 @@ export function ApplicationsPage() {
   const appsQuery = useQuery({
     queryKey: ["applications"],
     queryFn: () => apiRequest<ApplicationItem[]>("/applications", {}, accessToken),
-    enabled: Boolean(accessToken)
+    enabled: Boolean(accessToken),
+    refetchInterval: (query) => {
+      const rows = query.state.data || [];
+      return rows.some((a) => a.status === "deploying") ? 2500 : false;
+    }
   });
 
   const historyQuery = useQuery({
     queryKey: ["app-deployments", historyApp?.id],
     queryFn: () =>
       apiRequest<DeploymentRow[]>(`/applications/${historyApp!.id}/deployments`, {}, accessToken),
-    enabled: Boolean(accessToken) && Boolean(historyApp)
+    enabled: Boolean(accessToken) && Boolean(historyApp),
+    refetchInterval: 3000
   });
 
   const invalidateAll = () => {
@@ -58,6 +66,8 @@ export function ApplicationsPage() {
           body: JSON.stringify({
             name,
             git_repo: gitRepo,
+            branch,
+            dockerfile_path: dockerfilePath,
             language,
             environment_id: envId || envsQuery.data?.[0]?.id
           })
@@ -77,7 +87,7 @@ export function ApplicationsPage() {
     mutationFn: (app: ApplicationItem) => {
       const parts = app.current_version.split(".").map((n) => parseInt(n, 10) || 0);
       const nextVersion = `${parts[0]}.${parts[1]}.${(parts[2] || 0) + 1}`;
-      return apiRequest(
+      return apiRequest<{ status: string }>(
         `/applications/${app.id}/deploy`,
         {
           method: "POST",
@@ -86,8 +96,12 @@ export function ApplicationsPage() {
         accessToken
       );
     },
-    onSuccess: () => {
-      setFeedback("Deploy concluído com sucesso.");
+    onSuccess: (res) => {
+      setFeedback(
+        res.status === "queued"
+          ? "Build e container enfileirados! Acompanhe o status do card ou clique em Histórico."
+          : "Deploy concluído com sucesso."
+      );
       invalidateAll();
     },
     onError: (e) => setFeedback(e instanceof Error ? e.message : "Erro no deploy")
@@ -97,7 +111,7 @@ export function ApplicationsPage() {
     mutationFn: (appId: string) =>
       apiRequest(`/applications/${appId}/rollback`, { method: "POST", body: JSON.stringify({}) }, accessToken),
     onSuccess: () => {
-      setFeedback("Rollback executado.");
+      setFeedback("Rollback enfileirado/executado.");
       invalidateAll();
     },
     onError: (e) => setFeedback(e instanceof Error ? e.message : "Erro no rollback")
@@ -124,10 +138,12 @@ export function ApplicationsPage() {
     <div className="space-y-6">
       <div>
         <h1 className="text-2xl font-bold text-white">Applications</h1>
-        <p className="text-sm text-slate-400">Gerencie aplicações, execute deploys, consulte histórico, faça rollback e suspenda serviços.</p>
+        <p className="text-sm text-slate-400">
+          Cadastre repositórios Git com <code>Dockerfile</code>; ao clicar em <strong>Deploy</strong>, o Worker clona o código, constrói a imagem e sobe um container real no Docker.
+        </p>
       </div>
 
-      <form onSubmit={onSubmit} className="grid gap-4 rounded-xl border border-forge-border bg-forge-card p-5 md:grid-cols-4">
+      <form onSubmit={onSubmit} className="grid gap-3 rounded-xl border border-forge-border bg-forge-card p-5 md:grid-cols-6">
         <input
           required
           value={name}
@@ -140,6 +156,20 @@ export function ApplicationsPage() {
           value={gitRepo}
           onChange={(e) => setGitRepo(e.target.value)}
           placeholder="https://github.com/org/repo"
+          className="rounded-lg border border-forge-border bg-forge-bg px-3 py-2 text-sm text-white md:col-span-2"
+        />
+        <input
+          required
+          value={branch}
+          onChange={(e) => setBranch(e.target.value)}
+          placeholder="Branch (main)"
+          className="rounded-lg border border-forge-border bg-forge-bg px-3 py-2 text-sm text-white"
+        />
+        <input
+          required
+          value={dockerfilePath}
+          onChange={(e) => setDockerfilePath(e.target.value)}
+          placeholder="Dockerfile"
           className="rounded-lg border border-forge-border bg-forge-bg px-3 py-2 text-sm text-white"
         />
         <select
@@ -153,23 +183,21 @@ export function ApplicationsPage() {
             </option>
           ))}
         </select>
-        <div className="flex gap-2">
-          <input
-            required
-            value={language}
-            onChange={(e) => setLanguage(e.target.value)}
-            placeholder="Linguagem"
-            className="w-full rounded-lg border border-forge-border bg-forge-bg px-3 py-2 text-sm text-white"
-          />
-          <button
-            type="submit"
-            disabled={createMutation.isPending}
-            className="shrink-0 rounded-lg bg-forge-electric px-4 py-2 text-sm font-semibold text-white hover:bg-blue-500"
-          >
-            Cadastrar
-          </button>
-        </div>
-        {feedback && <p className="text-sm text-blue-300 md:col-span-4">{feedback}</p>}
+        <input
+          required
+          value={language}
+          onChange={(e) => setLanguage(e.target.value)}
+          placeholder="Linguagem"
+          className="rounded-lg border border-forge-border bg-forge-bg px-3 py-2 text-sm text-white md:col-span-2"
+        />
+        <button
+          type="submit"
+          disabled={createMutation.isPending}
+          className="rounded-lg bg-forge-electric px-4 py-2 text-sm font-semibold text-white hover:bg-blue-500"
+        >
+          Cadastrar
+        </button>
+        {feedback && <p className="text-sm text-blue-300 md:col-span-6">{feedback}</p>}
       </form>
 
       <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
@@ -182,18 +210,47 @@ export function ApplicationsPage() {
                   {app.language}
                 </span>
               </div>
-              <p className="mt-2 truncate text-xs text-slate-400">{app.git_repo}</p>
+              <p className="mt-2 truncate text-xs text-slate-400">{app.git_repo} ({app.branch})</p>
               <div className="mt-3 flex items-center justify-between text-xs text-slate-300">
-                <span>Status: <strong>{app.status}</strong></span>
+                <span>
+                  Status:{" "}
+                  <strong
+                    className={
+                      app.status === "failed"
+                        ? "text-rose-400"
+                        : app.status === "deploying"
+                          ? "text-amber-300"
+                          : "text-emerald-300"
+                    }
+                  >
+                    {app.status}
+                  </strong>
+                </span>
                 <span className="font-mono">v{app.current_version}</span>
               </div>
+              {app.container_name && (
+                <div className="mt-2 flex items-center justify-between rounded border border-forge-border bg-forge-bg px-2.5 py-1.5 font-mono text-xs">
+                  <span className="truncate text-slate-300">{app.container_name}</span>
+                  {app.runtime_url && (
+                    <a
+                      href={app.runtime_url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 text-cyan-300 hover:underline"
+                    >
+                      Abrir <ExternalLink className="h-3 w-3" />
+                    </a>
+                  )}
+                </div>
+              )}
             </div>
 
             <div className="mt-4 flex flex-wrap gap-2 border-t border-forge-border pt-3">
               <button
                 type="button"
                 onClick={() => deployMutation.mutate(app)}
-                className="inline-flex items-center gap-1 rounded-lg bg-forge-electric px-2.5 py-1.5 text-xs font-medium text-white hover:bg-blue-500"
+                disabled={app.status === "deploying"}
+                className="inline-flex items-center gap-1 rounded-lg bg-forge-electric px-2.5 py-1.5 text-xs font-medium text-white hover:bg-blue-500 disabled:opacity-50"
               >
                 <Rocket className="h-3.5 w-3.5" /> Deploy
               </button>
@@ -221,7 +278,7 @@ export function ApplicationsPage() {
               <button
                 type="button"
                 onClick={() => {
-                  if (window.confirm(`Remover ${app.name}?`)) deleteMutation.mutate(app.id);
+                  if (window.confirm(`Remover ${app.name} e seu container?`)) deleteMutation.mutate(app.id);
                 }}
                 className="ml-auto inline-flex items-center gap-1 rounded-lg border border-rose-500/30 px-2.5 py-1.5 text-xs text-rose-300 hover:bg-rose-500/10"
               >
@@ -235,25 +292,34 @@ export function ApplicationsPage() {
       {historyApp && (
         <section className="rounded-xl border border-forge-border bg-forge-card p-5">
           <div className="mb-3 flex items-center justify-between">
-            <h2 className="font-semibold text-white">Histórico de Deploys — {historyApp.name}</h2>
+            <h2 className="font-semibold text-white">Histórico &amp; Logs de Build — {historyApp.name}</h2>
             <button type="button" onClick={() => setHistoryApp(null)} className="text-xs text-slate-400">
               Fechar
             </button>
           </div>
-          <div className="space-y-2">
+          <div className="space-y-3">
             {(historyQuery.data || []).length === 0 ? (
               <p className="text-xs text-slate-400">Nenhum deploy registrado para esta aplicação.</p>
             ) : (
               (historyQuery.data || []).map((d) => (
-                <div key={d.id} className="flex items-center justify-between rounded border border-forge-border bg-forge-bg px-3 py-2 text-xs">
-                  <div>
-                    <span className="font-mono font-semibold text-blue-300">
-                      v{d.previous_version} → v{d.version}
+                <div key={d.id} className="rounded border border-forge-border bg-forge-bg p-3 text-xs">
+                  <div className="flex items-center justify-between">
+                    <div>
+                      <span className="font-mono font-semibold text-blue-300">
+                        v{d.previous_version} → v{d.version}
+                      </span>
+                      {d.is_rollback && <span className="ml-2 text-amber-300">(rollback)</span>}
+                      {d.notes && <span className="ml-2 text-slate-400">· {d.notes}</span>}
+                    </div>
+                    <span className={d.status === "failed" ? "text-rose-400" : "text-emerald-300"}>
+                      {d.status}
                     </span>
-                    {d.is_rollback && <span className="ml-2 text-amber-300">(rollback)</span>}
-                    {d.notes && <span className="ml-2 text-slate-400">· {d.notes}</span>}
                   </div>
-                  <span className="text-emerald-300">{d.status}</span>
+                  {d.logs && (
+                    <pre className="mt-2 max-h-48 overflow-auto whitespace-pre-wrap rounded bg-black/40 p-2 font-mono text-[11px] text-slate-300">
+                      {d.logs}
+                    </pre>
+                  )}
                 </div>
               ))
             )}
