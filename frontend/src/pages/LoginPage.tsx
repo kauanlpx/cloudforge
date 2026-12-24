@@ -96,7 +96,7 @@ export function LoginPage() {
                 value={fullName}
                 onChange={(e) => setFullName(e.target.value)}
                 className="w-full rounded-lg border border-forge-border bg-forge-bg px-3.5 py-2.5 text-sm text-white focus:border-forge-electric focus:outline-none"
-                placeholder="Ex.: Kauan Lopes"
+                placeholder="Ex.: Seu Nome"
               />
             </div>
           )}
@@ -110,7 +110,7 @@ export function LoginPage() {
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 className="w-full rounded-lg border border-forge-border bg-forge-bg px-3.5 py-2.5 text-sm text-white focus:border-forge-electric focus:outline-none"
-                placeholder="kauanlopes@gmail.com"
+                placeholder="nome@empresa.com"
               />
             </div>
           )}
